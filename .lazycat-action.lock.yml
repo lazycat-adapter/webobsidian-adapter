@@ -6,7 +6,7 @@ source:
     revision: c41967a93317b2a0f08511c349ef3dbaf78fc882
     tag: v0.1.1
 fingerprint: sha256:c13615232200a1d4ac83baa534998166272740801ab1248cb21de1f4290444f1
-status: packaged
+status: submitted
 images:
     - id: webobsidian
       source_ref: ttl.sh/lazycat-webobsidian1-0.1.1-c13615232200:24h@sha256:06625ccc8bb083eb570050ee4f1f501936d66c81d6c10b175cc53aa9f3978e13
@@ -25,3 +25,18 @@ application:
         - fix(links): exclude .trash/dot-dirs from link graph; drop obsvault from docker context
         - fix(links): resolve internal links to .canvas (and other non-md) files
 packaged_at: 2026-12-02T03:34:51.189639364Z
+reviews:
+    - id: 24556
+      source:
+        kind: git
+        version: 0.1.1
+        ref: refs/tags/v0.1.1
+        revision: c41967a93317b2a0f08511c349ef3dbaf78fc882
+        tag: v0.1.1
+      fingerprint: sha256:c13615232200a1d4ac83baa534998166272740801ab1248cb21de1f4290444f1
+      application_version: 0.1.1
+      lpk_sha256: 646251bcd679d887668ccacbb6942bec0677e4c3ecf2fa87c8c1f1ff96607396
+      status: waiting
+      created_at: 2026-12-02T03:35:13.592Z
+      submitted_at: 2026-12-02T03:35:13.717256695Z
+      checked_at: 2026-12-02T03:35:13.717257126Z
