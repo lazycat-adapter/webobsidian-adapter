@@ -1,0 +1,27 @@
+version: 2
+source:
+    kind: git
+    version: 0.1.1
+    ref: refs/tags/v0.1.1
+    revision: c41967a93317b2a0f08511c349ef3dbaf78fc882
+    tag: v0.1.1
+fingerprint: sha256:c13615232200a1d4ac83baa534998166272740801ab1248cb21de1f4290444f1
+status: packaged
+images:
+    - id: webobsidian
+      source_ref: ttl.sh/lazycat-webobsidian1-0.1.1-c13615232200:24h@sha256:06625ccc8bb083eb570050ee4f1f501936d66c81d6c10b175cc53aa9f3978e13
+      source_digest: sha256:06625ccc8bb083eb570050ee4f1f501936d66c81d6c10b175cc53aa9f3978e13
+      runtime_ref: registry.lazycat.cloud/peter/lazycat-webobsidian1-0.1.1-c13615232200:c63e38430dd45a3e
+application:
+    package: cloud.lazycat.app.webobsidian1
+    version: 0.1.1
+    lpk_sha256: 646251bcd679d887668ccacbb6942bec0677e4c3ecf2fa87c8c1f1ff96607396
+    changelog: |-
+        Upstream 0.1.1 (since 0.1.0)
+        - chore(release): v0.1.1
+        - Implement TRUST_PROXY configuration to enhance login rate limiting (#1)
+        - fix(security): block share-token privilege escalation + canvas/settings hardening
+        - docs: log canvas-link fix follow-ups (.trash shadowing, docker context) + prod deploy
+        - fix(links): exclude .trash/dot-dirs from link graph; drop obsvault from docker context
+        - fix(links): resolve internal links to .canvas (and other non-md) files
+packaged_at: 2026-12-02T03:34:51.189639364Z
