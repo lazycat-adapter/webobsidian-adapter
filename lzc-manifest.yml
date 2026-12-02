@@ -1,0 +1,69 @@
+usage: |
+  首次打开请设置本应用密码。笔记保存在当前用户网盘的 WebObsidian1Vault 文件夹。
+application:
+  subdomain: webobsidian1
+  multi_instance: true
+  public_path:
+    - /share/
+    - /public/shares/
+  routes:
+    - /=http://webobsidian:8787/
+  injects:
+    - id: webobsidian-password-request
+      'on': request
+      auth_required: true
+      when:
+        - /auth/setup
+        - /auth/login
+        - /auth/change-password
+      do:
+        - src: file:///lzcapp/pkg/content/password-request.js
+    - id: webobsidian-password-response
+      'on': response
+      auth_required: true
+      when:
+        - /auth/setup
+        - /auth/login
+        - /auth/change-password
+      do:
+        - src: file:///lzcapp/pkg/content/password-response.js
+    - id: lazycat-file-bridge
+      'on': request
+      auth_required: true
+      when:
+        - /__lazycat_file_bridge/*
+      do:
+        - src: file:///lzcapp/pkg/content/lazycat-injects/file-bridge.js
+          params:
+            appDomain: '{{ .S.AppDomain }}'
+            boxDomain: '{{ .S.BoxDomain }}'
+    - id: open-save-chooser
+      'on': browser
+      auth_required: true
+      when:
+        - /
+        - /note/*
+        - /graph
+      do:
+        - src: file:///lzcapp/pkg/content/lazycat-injects/lzc-file-chooser-inject.js
+          params:
+            locale: auto
+            diskRoot: /_lzc/files/home
+            fileBridgeRoot: /__lazycat_file_bridge
+services:
+  webobsidian:
+    image: webobsidian-lazycat:0.1.1
+    environment:
+      - PORT=8787
+      - HOST=0.0.0.0
+      - VAULT_PATH=/vault
+      - DATA_DIR=/data
+      - ALLOWED_ROOTS=/vault
+      - WEBOBSIDIAN_WATCH=auto
+      - LAZYCAT_LOCK_VAULT=true
+      - 'LAZYCAT_FILE_ORIGIN=https://file.{{ .S.BoxDomain }}'
+    binds:
+      - /lzcapp/run/mnt/home/WebObsidian1Vault:/vault
+      - /lzcapp/var/data:/data
+    healthcheck:
+      test_url: http://webobsidian:8787/healthz

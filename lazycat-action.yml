@@ -1,0 +1,58 @@
+version: 2
+
+project:
+  root: .
+  build_config: lzc-build.yml
+  package_file: package.yml
+  output: dist/cloud.lazycat.app.webobsidian1.lpk
+  target_arch: amd64
+
+source:
+  kind: git
+  url: https://github.com/xnohat/webobsidian.git
+  select:
+    strategy: semver-tag
+    channel: stable
+    tag_regex: '^v[0-9]+\.[0-9]+\.[0-9]+$'
+
+changelog:
+  mode: git-commits
+  git_url: https://github.com/xnohat/webobsidian.git
+  max_commits: 30
+
+state:
+  file: .lazycat-action.lock.yml
+
+update:
+  strategy: publish
+  allow_downgrade: false
+
+build:
+  run_buildscript: true
+  prepare:
+    mode: command
+    context: patches
+    command: ./scripts/build-image.sh --stage
+    output_image: ttl.sh/lazycat-webobsidian1-{version}-{fingerprint}:24h
+
+images:
+  - id: webobsidian
+    target: service
+    service: webobsidian
+    delivery:
+      mode: lazycat
+      copy_timeout: 45m
+      copy_idle_timeout: 15m
+
+stores:
+  official:
+    enabled: true
+    create_if_missing: false
+    skip_if_version_exists: true
+    continue_if_newer_version: true
+    changelog_locales: [zh, en]
+    retry:
+      enabled: true
+      max_attempts: 5
+      initial_delay: 2s
+      max_delay: 30s

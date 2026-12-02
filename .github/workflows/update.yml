@@ -1,0 +1,62 @@
+name: Update WebObsidian for LazyCat
+run-name: ${{ (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dry-run)) && 'WebObsidian · 检查更新' || 'WebObsidian · 构建并送审' }}
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/update.yml
+      - lazycat-action.yml
+      - lzc-build.yml
+      - lzc-manifest.yml
+      - package.yml
+      - icon.png
+      - patches/**
+      - scripts/**
+      - tests/**
+      - content/**
+  schedule:
+    - cron: '31 3 * * *'
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: 仅检查上游更新。取消勾选将构建镜像、打包并送审。
+        type: boolean
+        default: true
+      retry-rejected:
+        description: 修复适配后，重新构建已被拒绝的源版本。
+        type: boolean
+        default: false
+      force-rebuild:
+        description: 适配有变化时，使用同一上游版本生成新的应用版本。
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: webobsidian1-lazycat-update
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - run: python3 -B -m unittest discover -s tests -p 'test_*.py'
+      - run: node --test tests/*.test.cjs
+  update:
+    needs: verify
+    uses: lazycat-adapter/lazycat-action/.github/workflows/lazycat.yml@v1
+    with:
+      config: lazycat-action.yml
+      operation: auto
+      runner: ubuntu-24.04
+      toolchains: docker
+      enable-qemu: false
+      dry-run: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dry-run) }}
+      retry-rejected: ${{ github.event_name == 'workflow_dispatch' && inputs.retry-rejected }}
+      force-rebuild: ${{ github.event_name == 'workflow_dispatch' && inputs.force-rebuild }}
+    secrets: inherit

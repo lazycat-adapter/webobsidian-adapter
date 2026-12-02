@@ -1,0 +1,510 @@
+diff --git a/server/src/bootstrap.ts b/server/src/bootstrap.ts
+index 03b95cb..8ed834f 100644
+--- a/server/src/bootstrap.ts
++++ b/server/src/bootstrap.ts
+@@ -9,8 +9,7 @@ export async function loadSettings() {
+ 
+ /**
+  * WEBOBSIDIAN_PASSWORD không còn ghi vào settings.json; nó được dùng như mật khẩu
+- * override (khôi phục khi quên pass), kiểm tra trực tiếp lúc login. Mật khẩu đăng
+- * nhập mặc định là 123456. Chỉ log để báo override đang bật.
++ * override (khôi phục khi quên pass), kiểm tra trực tiếp lúc login. Chỉ log để báo override đang bật.
+  */
+ export async function setPasswordIfInitial(): Promise<void> {
+   if (config.initialPassword) {
+diff --git a/server/src/routes/auth.ts b/server/src/routes/auth.ts
+index 262adcf..7ca72fc 100644
+--- a/server/src/routes/auth.ts
++++ b/server/src/routes/auth.ts
+@@ -4,7 +4,7 @@ import { COOKIE_NAME, requireAuth } from '../middleware/auth.js';
+ import {
+   isPasswordSet,
+   hasCustomPassword,
+-  setUserPassword,
++  setupPassword,
+   checkPassword,
+   changePassword,
+   issueToken,
+@@ -35,24 +35,20 @@ function cookieOpts(req: Request) {
+ authRouter.get(
+   '/status',
+   asyncHandler(async (_req, res) => {
+-    // mustChangePassword=true ⇒ still on the default 123456; the UI forces a change.
+-    res.json({ passwordSet: await isPasswordSet(), mustChangePassword: !(await hasCustomPassword()) });
++    const passwordSet = await isPasswordSet();
++    res.json({ passwordSet, mustChangePassword: passwordSet && !(await hasCustomPassword()) });
+   }),
+ );
+ 
+ authRouter.post(
+   '/setup',
+   asyncHandler(async (req, res) => {
+-    if (await isPasswordSet()) {
+-      res.status(409).json({ error: 'Password already set' });
+-      return;
+-    }
+     const { password } = req.body ?? {};
+-    if (typeof password !== 'string') {
+-      res.status(400).json({ error: 'password required' });
++    if (typeof password !== 'string' || password.length < MIN_PASSWORD_LEN) {
++      res.status(400).json({ error: `Password must be at least ${MIN_PASSWORD_LEN} characters` });
+       return;
+     }
+-    await setUserPassword(password);
++    await setupPassword(password);
+     const token = await issueToken();
+     res.cookie(COOKIE_NAME, token, cookieOpts(req)).json({ ok: true });
+   }),
+@@ -71,18 +67,18 @@ authRouter.post(
+       res.status(400).json({ error: `Password must be at least ${MIN_PASSWORD_LEN} characters` });
+       return;
+     }
+-    try {
+-      await changePassword(currentPassword, newPassword);
+-    } catch {
+-      res.status(401).json({ error: 'Current password is incorrect' });
+-      return;
+-    }
++    await changePassword(currentPassword, newPassword);
+     res.json({ ok: true });
+   }),
+ );
+ 
+ authRouter.post(
+   '/login',
++  (req, res, next) => {
++    // Without the LazyCat gateway no credential is available for this request.
++    if (req.get('X-LazyCat-WebObsidian-Resume') === '1') { res.sendStatus(204); return; }
++    next();
++  },
+   loginRateLimit,
+   asyncHandler(async (req, res) => {
+     const { password } = req.body ?? {};
+diff --git a/server/src/services/auth.ts b/server/src/services/auth.ts
+index 188ae48..0894603 100644
+--- a/server/src/services/auth.ts
++++ b/server/src/services/auth.ts
+@@ -1,14 +1,12 @@
+ import { scrypt, randomBytes, timingSafeEqual, createHash } from 'node:crypto';
+ import { promisify } from 'node:util';
+ import jwt from 'jsonwebtoken';
+-import { getSettings, updateSettings } from './settings.js';
++import { getSettings, updateSettings, type Settings } from './settings.js';
+ import { config } from '../config.js';
+ 
+ const scryptAsync = promisify(scrypt);
+ const KEYLEN = 64;
+ 
+-/** Mật khẩu mặc định khi cài đặt — dùng được ngay, không cần bước setup. */
+-export const DEFAULT_PASSWORD = '123456';
+ export const MIN_PASSWORD_LEN = 6;
+ 
+ /** So sánh chuỗi an toàn về timing (cho override pass dạng plaintext). */
+@@ -34,58 +32,47 @@ export async function verifyPassword(password: string, stored: string): Promise<
+   return derived.length === expected.length && timingSafeEqual(derived, expected);
+ }
+ 
+-/**
+- * Luôn true: hệ thống luôn có mật khẩu đăng nhập hiệu dụng (tối thiểu là mặc
+- * định 123456). Giữ lại cho `/auth/status` và endpoint setup legacy.
+- */
++function configured(auth: Settings['auth']): boolean {
++  return Boolean(auth.userPasswordHash || auth.passwordHash || config.initialPassword);
++}
++
+ export async function isPasswordSet(): Promise<boolean> {
+-  return true;
++  return configured((await getSettings()).auth);
+ }
+ 
+-/** Đã đổi pass khỏi mặc định chưa? */
+ export async function hasCustomPassword(): Promise<boolean> {
+-  const s = await getSettings();
+-  return Boolean(s.auth.userPasswordHash);
++  return Boolean((await getSettings()).auth.userPasswordHash);
+ }
+ 
+-/** Lưu mật khẩu người dùng mới (ghi đè pass mặc định/pass cũ). */
+-export async function setUserPassword(password: string): Promise<void> {
+-  if (password.length < MIN_PASSWORD_LEN) {
+-    throw new Error(`Password must be at least ${MIN_PASSWORD_LEN} characters`);
+-  }
+-  const hash = await hashPassword(password);
+-  await updateSettings((d) => {
+-    d.auth.userPasswordHash = hash;
++// Check first-use ownership inside the settings transaction, before hashing.
++export async function setupPassword(password: string): Promise<void> {
++  await updateSettings(async (draft) => {
++    if (configured(draft.auth)) {
++      throw Object.assign(new Error('Password already set'), { status: 409 });
++    }
++    draft.auth.userPasswordHash = await hashPassword(password);
++    // Invalidate any sessions issued by a previous release with the built-in password.
++    draft.auth.jwtSecret = randomBytes(48).toString('hex');
+   });
+ }
+ 
+-/**
+- * Kiểm tra mật khẩu đăng nhập. Chấp nhận:
+- *  1) Mật khẩu người dùng (userPasswordHash), hoặc mặc định 123456 nếu chưa đổi.
+- *  2) Mật khẩu override để khôi phục: auth.passwordHash (hash, sửa tay) hoặc
+- *     env WEBOBSIDIAN_PASSWORD (plaintext) — luôn được chấp nhận.
+- */
+-export async function checkPassword(password: string): Promise<boolean> {
+-  const s = await getSettings();
+-
+-  // (1) Mật khẩu đăng nhập hiệu dụng.
+-  if (s.auth.userPasswordHash) {
+-    if (await verifyPassword(password, s.auth.userPasswordHash)) return true;
+-  } else if (safeEqualStr(password, DEFAULT_PASSWORD)) {
+-    return true;
+-  }
+-
+-  // (2) Mật khẩu override (recovery) — luôn kiểm tra, kể cả khi đã đổi pass.
+-  if (s.auth.passwordHash && (await verifyPassword(password, s.auth.passwordHash))) return true;
+-  if (config.initialPassword && safeEqualStr(password, config.initialPassword)) return true;
++async function matchesPassword(password: string, auth: Settings['auth']): Promise<boolean> {
++  if (auth.userPasswordHash && await verifyPassword(password, auth.userPasswordHash)) return true;
++  if (auth.passwordHash && await verifyPassword(password, auth.passwordHash)) return true;
++  return Boolean(config.initialPassword && safeEqualStr(password, config.initialPassword));
++}
+ 
+-  return false;
++export async function checkPassword(password: string): Promise<boolean> {
++  return matchesPassword(password, (await getSettings()).auth);
+ }
+ 
+-/** Đổi mật khẩu: xác minh pass hiện tại rồi lưu pass mới. */
+ export async function changePassword(current: string, next: string): Promise<void> {
+-  if (!(await checkPassword(current))) throw new Error('Current password is incorrect');
+-  await setUserPassword(next);
++  await updateSettings(async (draft) => {
++    if (!(await matchesPassword(current, draft.auth))) {
++      throw Object.assign(new Error('Current password is incorrect'), { status: 401 });
++    }
++    draft.auth.userPasswordHash = await hashPassword(next);
++  });
+ }
+ 
+ const TOKEN_TTL = '30d';
+@@ -107,6 +94,7 @@ export async function issueToken(): Promise<string> {
+ export async function verifyToken(token: string): Promise<boolean> {
+   try {
+     const s = await getSettings();
++    if (!configured(s.auth)) return false;
+     const payload = jwt.verify(token, s.auth.jwtSecret, { algorithms: ['HS256'] });
+     return typeof payload === 'object' && payload !== null && payload.sub === 'owner';
+   } catch {
+diff --git a/server/src/services/settings.ts b/server/src/services/settings.ts
+index 454aab5..85519d3 100644
+--- a/server/src/services/settings.ts
++++ b/server/src/services/settings.ts
+@@ -20,7 +20,7 @@ const SettingsSchema = z.object({
+   version: z.number().default(1),
+   auth: z
+     .object({
+-      // Mật khẩu người dùng đã đổi. Rỗng = đang dùng mật khẩu mặc định (123456).
++      // Mật khẩu người dùng đã đổi. Rỗng = chưa thiết lập.
+       userPasswordHash: z.string().default(''),
+       // Mật khẩu override để khôi phục khi quên pass (sửa tay vào file). Rỗng = không có.
+       passwordHash: z.string().default(''),
+@@ -149,8 +149,7 @@ export async function loadSettings(): Promise<Settings> {
+     }
+     // Migration: trước đây `passwordHash` là mật khẩu đăng nhập. Mô hình mới coi
+     // `passwordHash` là mật khẩu override và `userPasswordHash` là pass đăng nhập
+-    // (rỗng = mặc định 123456). Để file cũ không bị backdoor bằng 123456, chuyển
+-    // pass cũ sang `userPasswordHash` rồi xoá field override.
++    // Chuyển pass cũ sang `userPasswordHash` rồi xoá field override.
+     if (parsed.auth.passwordHash && !parsed.auth.userPasswordHash) {
+       parsed.auth.userPasswordHash = parsed.auth.passwordHash;
+       parsed.auth.passwordHash = '';
+@@ -160,7 +159,9 @@ export async function loadSettings(): Promise<Settings> {
+     if (ensureVaultBrowsable(parsed)) dirty = true;
+     cache = parsed;
+     if (dirty) await persist(cache);
+-  } catch {
++  } catch (error) {
++    // Only a missing file starts first-use setup. Preserve damaged settings for recovery.
++    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+     cache = defaults();
+     await persist(cache);
+   }
+@@ -171,17 +172,23 @@ export async function getSettings(): Promise<Settings> {
+   return cache ?? (await loadSettings());
+ }
+ 
+-/** Mutate settings via an updater fn, validate, persist, and refresh cache. */
++// Every update must see the last committed auth and vault settings.
++let pendingWrite = Promise.resolve();
++
++
+ export async function updateSettings(
+   mutator: (draft: Settings) => void | Promise<void>,
+ ): Promise<Settings> {
+-  const current = await getSettings();
+-  const draft: Settings = JSON.parse(JSON.stringify(current));
+-  await mutator(draft);
+-  const validated = SettingsSchema.parse(draft);
+-  cache = validated;
+-  await persist(validated);
+-  return validated;
++  const update = pendingWrite.then(async () => {
++    const draft: Settings = structuredClone(await getSettings());
++    await mutator(draft);
++    const validated = SettingsSchema.parse(draft);
++    await persist(validated);
++    cache = validated;
++    return validated;
++  });
++  pendingWrite = update.then(() => {}, () => {});
++  return update;
+ }
+ 
+ /** Redact secrets for sending to the client. */
+@@ -189,7 +196,6 @@ export function redactSettings(s: Settings) {
+   return {
+     ...s,
+     auth: {
+-      // hasCustomPassword=false nghĩa là đang dùng mật khẩu mặc định (123456).
+       hasCustomPassword: Boolean(s.auth.userPasswordHash),
+       hasOverridePassword: Boolean(s.auth.passwordHash),
+     },
+diff --git a/web/src/App.tsx b/web/src/App.tsx
+index 88ba337..5b1bbd7 100644
+--- a/web/src/App.tsx
++++ b/web/src/App.tsx
+@@ -153,8 +153,8 @@ export default function App() {
+   }, [isMobile, setMobileDrawer]);
+ 
+   if (checking) return <div className={theme} style={{ height: '100%' }} />;
+-  if (!authed) return <div className={theme}><Login onAuthed={() => setAuthed(true)} /></div>;
+-  // Signed in but still on the default password → block the app until it's changed.
++  if (!authed) return <div className={theme}><Login /></div>;
++  // A recovery-only account still needs to choose its own password.
+   if (mustChangePassword) return <div className={theme}><ForceChangePassword /></div>;
+ 
+   // On mobile the sidebars are overlay drawers (always mounted, slid in/out by
+diff --git a/web/src/components/ForceChangePassword.tsx b/web/src/components/ForceChangePassword.tsx
+index ab0b091..6b71069 100644
+--- a/web/src/components/ForceChangePassword.tsx
++++ b/web/src/components/ForceChangePassword.tsx
+@@ -4,15 +4,10 @@ import { useStore } from '../lib/store';
+ import Icon from './Icon';
+ 
+ const MIN_LEN = 6;
+-const DEFAULT_PASSWORD = '123456';
+ 
+-/**
+- * Blocking screen shown right after login when the account is still on the
+- * default password (server reports `mustChangePassword`). The vault can't be
+- * used until a custom password is set — there is no dismiss.
+- */
+ export default function ForceChangePassword() {
+   const setMustChangePassword = useStore((s) => s.setMustChangePassword);
++  const [current, setCurrent] = useState('');
+   const [next, setNext] = useState('');
+   const [confirm, setConfirm] = useState('');
+   const [err, setErr] = useState('');
+@@ -25,18 +20,13 @@ export default function ForceChangePassword() {
+       setErr(`Password must be at least ${MIN_LEN} characters`);
+       return;
+     }
+-    if (next === DEFAULT_PASSWORD) {
+-      setErr('Choose a password different from the default');
+-      return;
+-    }
+     if (next !== confirm) {
+       setErr('Passwords do not match');
+       return;
+     }
+     setBusy(true);
+     try {
+-      // Current password is the default; the server verifies it.
+-      await api.changePassword(DEFAULT_PASSWORD, next);
++      await api.changePassword(current, next);
+       setMustChangePassword(false);
+     } catch (e: any) {
+       setErr(e.message ?? 'Failed to change password');
+@@ -52,16 +42,21 @@ export default function ForceChangePassword() {
+           <Icon name="gem" size={40} />
+         </div>
+         <h1>Set a new password</h1>
+-        <p>
+-          You are signed in with the default password (<code>123456</code>). Choose a
+-          new password to secure your vault before continuing.
+-        </p>
++        <p>Confirm your recovery password and choose a password for this vault.</p>
++        <input
++          className="text-input"
++          type="password"
++          placeholder="Current password"
++          autoFocus
++          autoComplete="current-password"
++          value={current}
++          onChange={(e) => setCurrent(e.target.value)}
++        />
+         <div className="err">{err}</div>
+         <input
+           className="text-input"
+           type="password"
+           placeholder="New password"
+-          autoFocus
+           autoComplete="new-password"
+           value={next}
+           onChange={(e) => setNext(e.target.value)}
+diff --git a/web/src/components/Login.tsx b/web/src/components/Login.tsx
+index c0714d5..2dc94d0 100644
+--- a/web/src/components/Login.tsx
++++ b/web/src/components/Login.tsx
+@@ -3,17 +3,40 @@ import { api } from '../lib/api';
+ import { useStore } from '../lib/store';
+ import Icon from './Icon';
+ 
+-export default function Login({ onAuthed }: { onAuthed: () => void }) {
++export default function Login() {
++  const setAuthed = useStore((s) => s.setAuthed);
+   const setMustChangePassword = useStore((s) => s.setMustChangePassword);
+   const [needSetup, setNeedSetup] = useState(false);
++  const [checking, setChecking] = useState(true);
+   const [password, setPassword] = useState('');
+   const [confirm, setConfirm] = useState('');
+   const [err, setErr] = useState('');
+   const [busy, setBusy] = useState(false);
+ 
+   useEffect(() => {
+-    api.authStatus().then((s) => setNeedSetup(!s.passwordSet)).catch(() => {});
+-  }, []);
++    let active = true;
++    async function check() {
++      try {
++        const status = await api.authStatus();
++        if (!active) return;
++        setNeedSetup(!status.passwordSet);
++        const signedOut = sessionStorage.getItem('webobsidian.manual-login');
++        sessionStorage.removeItem('webobsidian.manual-login');
++        if (!status.passwordSet || signedOut) return;
++        const result = await api.resumeLogin();
++        if (active && result && result.ok) {
++          setMustChangePassword(Boolean(result.mustChangePassword));
++          setAuthed(true);
++        }
++      } catch {
++        // Missing or outdated saved credentials fall back to native password entry.
++      } finally {
++        if (active) setChecking(false);
++      }
++    }
++    void check();
++    return () => { active = false; };
++  }, [setAuthed, setMustChangePassword]);
+ 
+   const submit = async (e: React.FormEvent) => {
+     e.preventDefault();
+@@ -31,7 +54,7 @@ export default function Login({ onAuthed }: { onAuthed: () => void }) {
+         const r = await api.login(password);
+         setMustChangePassword(Boolean(r.mustChangePassword));
+       }
+-      onAuthed();
++      setAuthed(true);
+     } catch (e: any) {
+       setErr(e.message ?? 'Failed');
+     } finally {
+@@ -39,6 +62,8 @@ export default function Login({ onAuthed }: { onAuthed: () => void }) {
+     }
+   };
+ 
++  if (checking) return <div className="login-screen" aria-busy="true" />;
++
+   return (
+     <div className="login-screen">
+       <form className="login-card" onSubmit={submit}>
+@@ -53,6 +78,7 @@ export default function Login({ onAuthed }: { onAuthed: () => void }) {
+           type="password"
+           placeholder="Password"
+           autoFocus
++          autoComplete={needSetup ? 'new-password' : 'current-password'}
+           value={password}
+           onChange={(e) => setPassword(e.target.value)}
+         />
+@@ -61,6 +87,7 @@ export default function Login({ onAuthed }: { onAuthed: () => void }) {
+             className="text-input"
+             type="password"
+             placeholder="Confirm password"
++            autoComplete="new-password"
+             value={confirm}
+             onChange={(e) => setConfirm(e.target.value)}
+           />
+diff --git a/web/src/components/Settings.tsx b/web/src/components/Settings.tsx
+index 1fbf2d9..d0bbbce 100644
+--- a/web/src/components/Settings.tsx
++++ b/web/src/components/Settings.tsx
+@@ -35,7 +35,7 @@ export default function Settings() {
+             {section === 'sharing' && <Shares />}
+             {section === 'plugins' && <Plugins />}
+             {settings && section === 'appearance' && <Appearance s={settings} />}
+-            {section === 'account' && <AccountSettings s={settings} reload={() => api.getSettings().then(setSettings)} />}
++            {section === 'account' && <AccountSettings reload={() => api.getSettings().then(setSettings)} />}
+             {section === 'about' && <About />}
+           </div>
+         </div>
+@@ -406,14 +406,13 @@ function Appearance({ s }: { s: any }) {
+   );
+ }
+ 
+-function AccountSettings({ s, reload }: { s: any; reload: () => void }) {
++function AccountSettings({ reload }: { reload: () => void }) {
+   const [current, setCurrent] = useState('');
+   const [next, setNext] = useState('');
+   const [confirm, setConfirm] = useState('');
+   const [msg, setMsg] = useState('');
+   const [err, setErr] = useState('');
+   const [busy, setBusy] = useState(false);
+-  const usingDefault = !s?.auth?.hasCustomPassword;
+ 
+   const save = async () => {
+     setErr('');
+@@ -446,14 +445,8 @@ function AccountSettings({ s, reload }: { s: any; reload: () => void }) {
+       <h2>Account</h2>
+       <p style={{ color: 'var(--text-muted)' }}>
+         Mật khẩu đăng nhập vào WebObsidian.
+-        {usingDefault && (
+-          <>
+-            {' '}Bạn đang dùng <b>mật khẩu mặc định <code>123456</code></b> — hãy đổi mật khẩu để
+-            bảo mật vault.
+-          </>
+-        )}
+       </p>
+-      <Row name="Mật khẩu hiện tại" desc={usingDefault ? 'Mặc định là 123456' : undefined}>
++      <Row name="Mật khẩu hiện tại">
+         <input className="text-input" type="password" style={{ width: 240 }} value={current}
+           onChange={(e) => setCurrent(e.target.value)} autoComplete="current-password" />
+       </Row>
+@@ -480,7 +473,10 @@ function AccountSettings({ s, reload }: { s: any; reload: () => void }) {
+ }
+ 
+ function About() {
+-  const logout = async () => { await api.logout(); location.reload(); };
++  const logout = async () => {
++    await api.logout();
++    try { sessionStorage.setItem('webobsidian.manual-login', '1'); } finally { location.reload(); }
++  };
+   return (
+     <div>
+       <h2>About WebObsidian</h2>
+diff --git a/web/src/lib/api.ts b/web/src/lib/api.ts
+index fcea238..d5a83d1 100644
+--- a/web/src/lib/api.ts
++++ b/web/src/lib/api.ts
+@@ -97,6 +97,12 @@ export const api = {
+       method: 'POST',
+       body: JSON.stringify({ password }),
+     }),
++  resumeLogin: () =>
++    req<{ ok: true; mustChangePassword: boolean } | ''>('/auth/login', {
++      method: 'POST',
++      headers: { 'X-LazyCat-WebObsidian-Resume': '1' },
++      body: '{}',
++    }),
+   logout: () => req<{ ok: true }>('/auth/logout', { method: 'POST' }),
+   changePassword: (currentPassword: string, newPassword: string) =>
+     req<{ ok: true }>('/auth/change-password', {

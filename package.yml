@@ -1,0 +1,24 @@
+package: cloud.lazycat.app.webobsidian1
+# The action advances this seed to the selected upstream tag on the first release.
+version: 0.1.0
+name: WebObsidian
+description: 一个兼容 Obsidian 使用习惯的自托管 Web 笔记应用，适合把个人 Markdown 知识库、附件和分享能力放到同一个私有实例中。
+homepage: https://github.com/xnohat/webobsidian
+author: xnohat
+license: MIT
+min_os_version: 1.5.0
+unsupported_platforms:
+  - tvos
+permissions:
+  required:
+    - document.read
+    - document.write
+  optional:
+    - net.internet
+locales:
+  zh-CN:
+    name: WebObsidian
+    description: 一个兼容 Obsidian 使用习惯的自托管 Web 笔记应用，适合把个人 Markdown 知识库、附件和分享能力放到同一个私有实例中。
+  en-US:
+    name: WebObsidian
+    description: A self-hosted web notebook with an Obsidian-compatible workflow for managing Markdown notes, attachments, and shares in a private instance.

@@ -1,0 +1,172 @@
+diff --git a/server/src/config.ts b/server/src/config.ts
+index c2429d8..dcb0dc2 100644
+--- a/server/src/config.ts
++++ b/server/src/config.ts
+@@ -7,6 +7,7 @@ export interface RuntimeConfig {
+   dataDir: string;
+   /** Default vault path used on first run if settings has none. */
+   defaultVaultPath: string;
++  lockVault: boolean;
+   /** Roots the folder browser is allowed to traverse. */
+   allowedRoots: string[];
+   initialPassword?: string;
+@@ -59,6 +60,7 @@ export const config: RuntimeConfig = {
+   host: process.env.HOST ?? '0.0.0.0',
+   dataDir: path.resolve(process.env.DATA_DIR ?? './data'),
+   defaultVaultPath: path.resolve(process.env.VAULT_PATH ?? './sample-vault'),
++  lockVault: process.env.LAZYCAT_LOCK_VAULT === 'true',
+   allowedRoots: resolveRoots(),
+   initialPassword: process.env.WEBOBSIDIAN_PASSWORD || undefined,
+   isProd: process.env.NODE_ENV === 'production',
+diff --git a/server/src/index.ts b/server/src/index.ts
+index 3babd98..d6bf835 100644
+--- a/server/src/index.ts
++++ b/server/src/index.ts
+@@ -82,7 +82,11 @@ async function main() {
+           fontSrc: ["'self'", 'data:'],
+           connectSrc: ["'self'", 'ws:', 'wss:'],
+           objectSrc: ["'none'"],
+-          frameSrc: ["'self'", 'blob:'],
++          frameSrc: ["'self'", 'blob:', (req) => {
++            const pathname = (req.url ?? '').split('?')[0];
++            const editor = pathname === '/' || pathname === '/graph' || pathname.startsWith('/note/');
++            return editor ? process.env.LAZYCAT_FILE_ORIGIN ?? '' : '';
++          }],
+           baseUri: ["'self'"],
+           formAction: ["'self'"],
+           frameAncestors: ["'none'"],
+diff --git a/server/src/routes/settings.ts b/server/src/routes/settings.ts
+index 3267415..ce0a894 100644
+--- a/server/src/routes/settings.ts
++++ b/server/src/routes/settings.ts
+@@ -6,6 +6,7 @@ import { asyncHandler } from '../middleware/error.js';
+ import { requireAuth } from '../middleware/auth.js';
+ import { getSettings, updateSettings, redactSettings, ensureVaultBrowsable } from '../services/settings.js';
+ import { config } from '../config.js';
++import { getTrashRoot } from '../services/vault.js';
+ 
+ export const settingsRouter = Router();
+ settingsRouter.use(requireAuth);
+@@ -22,6 +23,16 @@ settingsRouter.put(
+   '/',
+   asyncHandler(async (req, res) => {
+     const body = req.body ?? {};
++    if (config.lockVault && body.vault) {
++      const { path: requestedPath, allowedRoots } = body.vault;
++      if (requestedPath !== undefined && requestedPath !== config.defaultVaultPath ||
++          allowedRoots !== undefined && !(Array.isArray(allowedRoots) &&
++            allowedRoots.length === 1 && allowedRoots[0] === config.defaultVaultPath)) {
++        res.status(403).json({ error: 'The LazyCat vault location is fixed.' });
++        return;
++      }
++    }
++    if (typeof body.vault?.trash === 'string') await getTrashRoot(body.vault.trash);
+     // A changed vault.path turns the whole files API into read/write over that
+     // tree, so constrain it to the allowed roots (same gate as Browse…) and
+     // require it to be an existing directory before persisting.
+@@ -99,6 +110,10 @@ async function assertVaultPathAllowed(v: any): Promise<void> {
+ settingsRouter.get(
+   '/browse',
+   asyncHandler(async (req, res) => {
++    if (config.lockVault) {
++      res.status(403).json({ error: 'The LazyCat vault location is fixed.' });
++      return;
++    }
+     const s = await getSettings();
+     const roots = s.vault.allowedRoots.length
+       ? s.vault.allowedRoots
+diff --git a/server/src/services/settings.ts b/server/src/services/settings.ts
+index 85519d3..599fd29 100644
+--- a/server/src/services/settings.ts
++++ b/server/src/services/settings.ts
+@@ -95,6 +95,7 @@ function defaults(): Settings {
+   base.vault.allowedRoots = config.allowedRoots.length
+     ? config.allowedRoots
+     : [path.dirname(config.defaultVaultPath), config.defaultVaultPath];
++  if (config.lockVault) base.vault.allowedRoots = [config.defaultVaultPath];
+   return base;
+ }
+ 
+@@ -106,6 +107,15 @@ function defaults(): Settings {
+  * whenever it isn't already covered. Returns true if it mutated the draft.
+  */
+ export function ensureVaultBrowsable(d: Settings): boolean {
++  if (config.lockVault) {
++    const root = config.defaultVaultPath;
++    if (d.vault.path === root && d.vault.allowedRoots.length === 1 && d.vault.allowedRoots[0] === root) {
++      return false;
++    }
++    d.vault.path = root;
++    d.vault.allowedRoots = [root];
++    return true;
++  }
+   const vaultPath = path.resolve(d.vault.path);
+   const roots = d.vault.allowedRoots ?? [];
+   const covered = roots.some((r) => {
+@@ -199,6 +209,7 @@ export function redactSettings(s: Settings) {
+       hasCustomPassword: Boolean(s.auth.userPasswordHash),
+       hasOverridePassword: Boolean(s.auth.passwordHash),
+     },
++    vault: { ...s.vault, locked: config.lockVault },
+     git: { ...s.git, token: s.git.token ? '••••••••' : '' },
+     api: {
+       ...s.api,
+diff --git a/server/src/services/vault.ts b/server/src/services/vault.ts
+index 6507dc6..6b39c33 100644
+--- a/server/src/services/vault.ts
++++ b/server/src/services/vault.ts
+@@ -249,11 +249,10 @@ export async function remove(rel: string): Promise<void> {
+ 
+ /** Move a path into the vault trash folder, preserving relative layout. */
+ export async function trash(rel: string): Promise<string> {
+-  const s = await getSettings();
+   const root = await getVaultRoot();
+   const absFrom = await resolveInVault(rel);
+-  const trashRoot = path.join(root, s.vault.trash);
+-  const dest = path.join(trashRoot, rel);
++  const trashRoot = await getTrashRoot();
++  const dest = await resolveInVault(path.join(toRel(root, trashRoot), toRel(root, absFrom)));
+   await fs.mkdir(path.dirname(dest), { recursive: true });
+   // avoid collision
+   let finalDest = dest;
+@@ -285,10 +284,12 @@ export interface TrashItem {
+   mtime: number; // deletion time (file mtime when it landed in trash)
+ }
+ 
+-async function getTrashRoot(): Promise<string> {
+-  const s = await getSettings();
+-  const root = await getVaultRoot();
+-  return path.join(root, s.vault.trash);
++export async function getTrashRoot(configuredPath?: string): Promise<string> {
++  const dir = await resolveInVault(configuredPath ?? (await getSettings()).vault.trash);
++  if (dir === await getVaultRoot()) {
++    throw Object.assign(new Error('Trash must be a subdirectory of the vault.'), { status: 400 });
++  }
++  return dir;
+ }
+ 
+ /** Confirm `abs` lives inside the trash folder; return its trash-relative path. */
+diff --git a/web/src/components/Settings.tsx b/web/src/components/Settings.tsx
+index d0bbbce..87c54c0 100644
+--- a/web/src/components/Settings.tsx
++++ b/web/src/components/Settings.tsx
+@@ -85,13 +85,15 @@ function VaultSettings({ s, reload }: { s: any; reload: () => void }) {
+   return (
+     <div>
+       <h2>Vault & Files</h2>
+-      <Row name="Vault path" desc="Absolute path on the server to your notes folder">
+-        <input className="text-input" style={{ width: 260 }} value={path} onChange={(e) => setPath(e.target.value)} />
++      <Row name="Vault path" desc={s.vault.locked ? "Folder in your personal LazyCat drive" : "Absolute path on the server to your notes folder"}>
++        {s.vault.locked ? <code>WebObsidian1Vault</code> : (
++          <input className="text-input" style={{ width: 260 }} value={path} onChange={(e) => setPath(e.target.value)} />
++        )}
+       </Row>
+-      <div style={{ display: 'flex', gap: 8, margin: '8px 0' }}>
++      {!s.vault.locked && <div style={{ display: 'flex', gap: 8, margin: '8px 0' }}>
+         <button className="btn secondary" onClick={() => browse()}>Browse…</button>
+         <button className="btn" onClick={save}>Save vault path</button>
+-      </div>
++      </div>}
+       {browser && !browser.error && (
+         <div style={{ border: '1px solid var(--bg-modifier-border)', borderRadius: 6, padding: 8, marginTop: 8 }}>
+           <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 6 }}>{browser.dir}</div>
