@@ -52,8 +52,8 @@ application:
             fileBridgeRoot: /__lazycat_file_bridge
 services:
   webobsidian:
-    # upstream: ttl.sh/lazycat-webobsidian1-0.1.1-c13615232200:24h@sha256:06625ccc8bb083eb570050ee4f1f501936d66c81d6c10b175cc53aa9f3978e13
-    image: registry.lazycat.cloud/peter/lazycat-webobsidian1-0.1.1-c13615232200:c63e38430dd45a3e
+    # upstream: ttl.sh/lazycat-webobsidian1-0.1.2-09e913073808:24h@sha256:8bc290b0b22d6d078eed73750e5a0647909e175ee6e49e61aa086cceb439a11a
+    image: registry.lazycat.cloud/peter/lazycat-webobsidian1-0.1.2-09e913073808:f324144da5665bbb
     environment:
       - PORT=8787
       - HOST=0.0.0.0
